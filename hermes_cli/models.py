@@ -1876,6 +1876,10 @@ def _credential_fingerprint(provider: str) -> str:
     if provider == "anthropic":  # route extra_headers (anthropic-workspace-id) at every endpoint discovery may probe
         from hermes_cli.runtime_provider import anthropic_catalog_headers_identity
         parts.append(anthropic_catalog_headers_identity(_get_model_config_dict()))
+    if provider == "ai-gateway" and not _provider_env("AI_GATEWAY_API_KEY"):
+        from hermes_cli.models_credential_pool import catalog_pool_identity
+
+        parts.append(catalog_pool_identity(provider))
     if provider == "ollama":
         provider_cfg = _get_provider_config_dict("ollama")
         key_env = provider_cfg.get("key_env") or provider_cfg.get("api_key_env") or ""
@@ -2470,28 +2474,8 @@ def deepinfra_base_url(section: Optional[dict] = None) -> str:
 
 def _fetch_ai_gateway_models(timeout: float = 5.0) -> Optional[list[str]]:
     """Fetch available language models with tool-use from AI Gateway."""
-    api_key = _provider_env("AI_GATEWAY_API_KEY")
-    base_url = _provider_env("AI_GATEWAY_BASE_URL")
-    if not api_key:
-        from hermes_cli.models_credential_pool import pool_api_key_for_catalog
-
-        api_key, pool_base_url = pool_api_key_for_catalog("ai-gateway")
-        base_url = base_url or pool_base_url
-    if not api_key:
-        return None
-    if not base_url:
-        from hermes_constants import AI_GATEWAY_BASE_URL
-        base_url = AI_GATEWAY_BASE_URL
-
-    headers = {"Authorization": f"Bearer {api_key}", "User-Agent": hermes_user_agent()}
-    try:
-        url = base_url.rstrip("/") + "/models"
-        data = _get_json(url, timeout=timeout, headers=headers)
-        return [
-            m["id"] for m in data.get("data", [])
-            if m.get("id") and m.get("type") == "language" and "tool-use" in (m.get("tags") or [])]
-    except Exception:
-        return None
+    from hermes_cli.models_ai_gateway_catalog import fetch_subscription_catalog
+    return fetch_subscription_catalog(_provider_env, _get_json, timeout=timeout, user_agent=hermes_user_agent)
 
 
 def fetch_api_models(

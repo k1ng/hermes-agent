@@ -6,8 +6,13 @@ where hermes's shared picker expects ``prompt`` / ``completion``; these tests
 pin the translation and the curated-list filtering.
 """
 import json
+import time
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
+import pytest
+
+from hermes_constants import get_hermes_home
 from hermes_cli import models as models_module
 from hermes_cli import models_pricing
 from hermes_cli.models import VERCEL_AI_GATEWAY_MODELS, _ai_gateway_model_is_free, fetch_ai_gateway_models
@@ -237,3 +242,173 @@ def test_fetch_ai_gateway_models_routes_bearer_through_catalog_opener(monkeypatc
         assert models_module._fetch_ai_gateway_models() == []
     req = opener.call_args.args[0]
     assert req.get_header("Authorization") == "Bearer gw-secret"
+
+
+@pytest.mark.parametrize("strategy, first_health", [
+    pytest.param("round_robin", {"last_status": "dead", "last_status_at": 1}, id="dead-first"),
+    pytest.param("least_used", {"request_count": 10}, id="least-used"),
+])
+def test_ai_gateway_picker_uses_preferred_healthy_pool_key(monkeypatch, strategy, first_health):
+    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.setenv("AI_GATEWAY_BASE_URL", "https://default.example.test/v1")
+    home = get_hermes_home()
+    (home / "config.yaml").write_text(f"credential_pool_strategies: {{ai-gateway: {strategy}}}\n")
+    store = home / "auth.json"
+    store.write_text(json.dumps({"version": 1, "credential_pool": {"ai-gateway": [
+        {"id": "first", "auth_type": "api_key", "priority": 0, "access_token": "first-key",
+         "base_url": "https://first.example.test/v1", **first_health},
+        {"id": "oauth", "auth_type": "oauth", "priority": 1, "access_token": "oauth-token"},
+        {"id": "preferred", "auth_type": "api_key", "priority": 2, "access_token": "pass-key",
+         "base_url": "https://pass.example.test/v1", "request_count": 1},
+        {"id": "backup", "auth_type": "api_key", "priority": 3, "access_token": "backup-key",
+         "base_url": "https://backup.example.test/v1", "request_count": 2},
+    ]}}))
+    before = store.read_bytes()
+    subscription_model = "subscription/featured-chat"
+    seen = []
+
+    def open_catalog(request, *, timeout):
+        route = (request.get_header("Authorization"), request.full_url)
+        seen.append(route)
+        data = [{"id": subscription_model, "type": "language", "tags": ["tool-use"]}]
+        return _mock_urlopen({"data": data if route == expected_route else []})
+
+    expected_route = ("Bearer pass-key", "https://pass.example.test/v1/models")
+    monkeypatch.setattr(models_module, "_urlopen_model_catalog_request", open_catalog)
+
+    assert models_module.provider_model_ids("ai-gateway") == [subscription_model], seen
+    assert models_module.provider_model_ids("ai-gateway") == [subscription_model]
+    assert seen == [expected_route, expected_route]
+    assert store.read_bytes() == before
+
+
+def _stored_gateway_keys(monkeypatch, rows, *, strategy="fill_first"):
+    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("AI_GATEWAY_BASE_URL", raising=False)
+    home = get_hermes_home()
+    config = home / "config.yaml"
+    config.write_text(f"credential_pool_strategies: {{ai-gateway: {strategy}}}\n")
+    (home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"ai-gateway": [
+        {"auth_type": "api_key", "id": str(index), "priority": index, **row}
+        for index, row in enumerate(rows)
+    ]}}))
+    return config
+
+
+def _model_catalog_for_keys(monkeypatch, models_by_key):
+    requests = []
+
+    def open_catalog(request, *, timeout):
+        authorization = request.get_header("Authorization")
+        requests.append((authorization, request.full_url))
+        model = models_by_key[authorization]
+        return _mock_urlopen({"data": [{"id": model, "type": "language", "tags": ["tool-use"]}]})
+
+    monkeypatch.setattr(models_module, "_urlopen_model_catalog_request", open_catalog)
+    return requests
+
+
+def test_gateway_pool_key_ignores_unused_inference_url(monkeypatch):
+    _stored_gateway_keys(monkeypatch, [{"access_token": "pass-key",
+                                      "inference_base_url": "https://unrelated.example.test/v1"}])
+    monkeypatch.setenv("AI_GATEWAY_BASE_URL", "https://env-only.example.test/v1")
+    requests = _model_catalog_for_keys(monkeypatch, {"Bearer pass-key": "subscription/chat"})
+
+    assert models_module.provider_model_ids("ai-gateway") == ["subscription/chat"]
+    assert requests == [("Bearer pass-key", "https://ai-gateway.vercel.sh/v1/models")]
+
+
+@pytest.mark.parametrize("bad_fields", [{"priority": None}, {"request_count": "0"}])
+def test_gateway_malformed_pool_row_does_not_hide_valid_key(monkeypatch, bad_fields):
+    _stored_gateway_keys(monkeypatch, [
+        {"access_token": "malformed-key", **bad_fields},
+        {"access_token": "valid-key", "request_count": 0},
+    ], strategy="least_used")
+    requests = _model_catalog_for_keys(monkeypatch, {"Bearer valid-key": "subscription/chat"})
+
+    assert models_module.provider_model_ids("ai-gateway") == ["subscription/chat"]
+    assert [auth for auth, _ in requests] == ["Bearer valid-key"]
+
+
+def test_cached_gateway_picker_refreshes_when_pool_strategy_changes(monkeypatch):
+    config = _stored_gateway_keys(monkeypatch, [
+        {"access_token": "first-key", "request_count": 9},
+        {"access_token": "least-used-key", "request_count": 0},
+    ])
+    requests = _model_catalog_for_keys(monkeypatch, {
+        "Bearer first-key": "subscription/first", "Bearer least-used-key": "subscription/second",
+    })
+
+    assert models_module.cached_provider_model_ids("ai-gateway") == ["subscription/first"]
+    assert models_module.cached_provider_model_ids("ai-gateway") == ["subscription/first"]
+    assert len(requests) == 1
+
+    config.write_text("credential_pool_strategies: {ai-gateway: least_used}\n")
+
+    assert models_module.cached_provider_model_ids("ai-gateway") == ["subscription/second"]
+    assert [auth for auth, _ in requests] == ["Bearer first-key", "Bearer least-used-key"]
+
+
+def test_gateway_keyless_sibling_does_not_shorten_pool_cooldown(monkeypatch):
+    _stored_gateway_keys(monkeypatch, [
+        {"access_token": "cooling-key", "last_status": "exhausted", "last_error_code": 429,
+         "last_status_at": time.time() - 120},
+        {"access_token": ""},
+    ])
+    requests = _model_catalog_for_keys(monkeypatch, {"Bearer cooling-key": "subscription/chat"})
+
+    assert models_module._fetch_ai_gateway_models() is None
+    assert requests == []
+
+
+@pytest.mark.parametrize("untyped", ["missing", None])
+def test_gateway_pool_requires_explicit_api_key_type(monkeypatch, untyped):
+    from hermes_cli import auth
+
+    rows = [{"access_token": "not-an-api-key"}, {"auth_type": "api_key", "access_token": "valid-key"}]
+    if untyped != "missing":
+        rows[0]["auth_type"] = untyped
+    monkeypatch.setattr(auth, "read_credential_pool", lambda provider: rows)
+    requests = _model_catalog_for_keys(monkeypatch, {"Bearer valid-key": "subscription/chat"})
+
+    assert models_module.provider_model_ids("ai-gateway") == ["subscription/chat"]
+    assert [key for key, _ in requests] == ["Bearer valid-key"]
+
+
+@pytest.mark.parametrize("health", [
+    {"last_status": "exhausted", "last_status_at": {"bad": 1}},
+    {"model_cooldowns": [1]},
+])
+def test_gateway_bad_health_data_does_not_hide_healthy_sibling(monkeypatch, health):
+    _stored_gateway_keys(monkeypatch, [
+        {"access_token": "bad-health-key", **health}, {"access_token": "valid-key"},
+    ])
+    requests = _model_catalog_for_keys(monkeypatch, {"Bearer valid-key": "subscription/chat"})
+
+    assert models_module.provider_model_ids("ai-gateway") == ["subscription/chat"]
+    assert [key for key, _ in requests] == ["Bearer valid-key"]
+
+
+def test_cached_gateway_picker_refreshes_when_preferred_key_cooldown_expires(monkeypatch):
+    from agent import credential_pool_selection
+
+    clock = SimpleNamespace(now=time.time())
+    monkeypatch.setattr(credential_pool_selection, "time", SimpleNamespace(time=lambda: clock.now))
+    _stored_gateway_keys(monkeypatch, [
+        {"access_token": "preferred-key", "last_status": "exhausted", "last_error_reset_at": clock.now + 60},
+        {"access_token": "backup-key"},
+    ])
+    requests = _model_catalog_for_keys(monkeypatch, {
+        "Bearer preferred-key": "subscription/preferred", "Bearer backup-key": "subscription/backup",
+    })
+    store = get_hermes_home() / "auth.json"
+    original = store.read_bytes()
+
+    assert models_module.cached_provider_model_ids("ai-gateway") == ["subscription/backup"]
+    assert models_module.cached_provider_model_ids("ai-gateway") == ["subscription/backup"]
+    assert len(requests) == 1
+    clock.now += 61
+
+    assert models_module.cached_provider_model_ids("ai-gateway") == ["subscription/preferred"]
+    assert [key for key, _ in requests] == ["Bearer backup-key", "Bearer preferred-key"]
+    assert store.read_bytes() == original

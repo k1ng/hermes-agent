@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from hermes_cli import models
 
 
@@ -30,6 +32,8 @@ def test_anthropic_picker_discovers_models_with_pool_api_key(monkeypatch):
         "hermes_cli.auth.read_credential_pool",
         lambda provider: (
             [
+                {"access_token": "untyped-key"},
+                {"auth_type": None, "access_token": "null-type-key"},
                 {
                     "auth_type": "api_key",
                     "access_token": "sk-ant-api03-pool-key",
@@ -61,7 +65,8 @@ def test_anthropic_picker_discovers_models_with_pool_api_key(monkeypatch):
     assert "authorization" not in captured["headers"]
 
 
-def test_anthropic_pool_api_key_overrides_conflicting_active_endpoint(monkeypatch):
+@pytest.mark.parametrize("pool_url_field", ["base_url", "inference_base_url"])
+def test_anthropic_pool_api_key_overrides_conflicting_active_endpoint(monkeypatch, pool_url_field):
     """A pool-scoped key must never reach the active model's other endpoint."""
     active_endpoint = "https://active.example/anthropic/v1"
     pool_endpoint = "https://pool.example/anthropic/v1"
@@ -81,7 +86,7 @@ def test_anthropic_pool_api_key_overrides_conflicting_active_endpoint(monkeypatc
                 {
                     "auth_type": "api_key",
                     "access_token": "proxy-key",
-                    "base_url": pool_endpoint,
+                    pool_url_field: pool_endpoint,
                 }
             ]
             if provider == "anthropic"
